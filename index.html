@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Metro Kur</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;font:15px system-ui,sans-serif}
+body{display:flex;flex-direction:column;height:100dvh}
+header,footer{display:flex;gap:6px;padding:8px;background:#111827;color:#fff;align-items:center;flex-wrap:wrap}
+header{padding-top:calc(8px + env(safe-area-inset-top))}
+footer{padding-bottom:calc(8px + env(safe-area-inset-bottom))}
+#map{flex:1}
+button,select{font:inherit;border:0;border-radius:8px;padding:8px 10px;background:#374151;color:#fff}
+button.on{background:#2563eb}
+#info{width:100%;font-size:13px}
+</style>
+</head>
+<body>
+<header>
+  <select id="city" aria-label="Şehir"></select>
+  <button id="base">Uydu</button>
+  <button id="real">Gerçek hatları yükle</button>
+  <div id="info"></div>
+</header>
+<div id="map"></div>
+<footer>
+  <button id="new">+ Yeni hat</button>
+  <button id="extend">Hattı uzat</button>
+  <button id="undo">Geri al</button>
+  <button id="done">Bitir</button>
+  <button id="reset">Sıfırla</button>
+</footer>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+const CITIES={ankara:{name:'Ankara',c:[39.925,32.854],bbox:'39.80,32.50,40.10,33.05'},
+ istanbul:{name:'İstanbul',c:[41.015,28.98],bbox:'40.80,28.50,41.35,29.50'},
+ izmir:{name:'İzmir',c:[38.423,27.143],bbox:'38.25,26.90,38.60,27.35'}};
+const COLORS=['#e11d48','#2563eb','#16a34a','#f59e0b','#9333ea','#0891b2'];
+const START=5000, KM_COST=80, STATION_COST=25; // milyon $, oyun değerleri
+const $=id=>document.getElementById(id);
+const map=L.map('map',{zoomControl:false});
+const light=L.tileLayer('https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png',{attribution:'© OpenStreetMap © CARTO',maxZoom:19});
+const sat=L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',{attribution:'Tiles © Esri',maxZoom:19});
+light.addTo(map);
+const realLayer=L.layerGroup().addTo(map), mine=L.layerGroup().addTo(map);
+let city='ankara', lines=[], mode=null, active=null, ends=[];
+
+function save(){try{localStorage.setItem('metro-'+city,JSON.stringify(lines))}catch(e){}}
+function load(){try{return JSON.parse(localStorage.getItem('metro-'+city))||[]}catch(e){return[]}}
+// bir hattın parası ödenen parçaları: uzatmada ilk nokta mevcut duraktır, ücretsiz
+function stats(){let km=0,st=0;for(const l of lines){for(let i=1;i<l.pts.length;i++)km+=map.distance(l.pts[i-1],l.pts[i])/1000;st+=l.pts.length-(l.ext?1:0)}
+ return{km,st,left:START-km*KM_COST-st*STATION_COST}}
+function info(msg){const s=stats();$('info').textContent=`Bütçe: ${Math.round(s.left)} M$ · ${s.km.toFixed(1)} km · ${s.st} durak`+(msg?' — '+msg:'')}
+function draw(msg){
+ mine.clearLayers();
+ for(const l of lines){L.polyline(l.pts,{color:l.color,weight:6,dashArray:l.ext?'10 8':null}).addTo(mine);
+  l.pts.forEach(p=>L.circleMarker(p,{radius:6,color:l.color,fillColor:'#fff',fillOpacity:1,interactive:false}).addTo(mine))}
+ info(msg);
+}
+function setMode(m,msg){mode=m;active=null;$('new').classList.toggle('on',m==='new');$('extend').classList.toggle('on',m==='extend');draw(msg)}
+function addPoint(p){
+ const last=active.pts[active.pts.length-1];
+ if(last){const cost=map.distance(last,p)/1000*KM_COST+STATION_COST;if(cost>stats().left)return info('Bütçe yetmiyor')}
+ else if(STATION_COST>stats().left)return info('Bütçe yetmiyor');
+ active.pts.push(p);if(!lines.includes(active))lines.push(active);save();draw();
+}
+// uzatma: en yakın uç durağı seç (gerçek hat ya da kendi hattın)
+function pickEnd(ll){
+ const all=ends.slice();
+ for(const l of lines)if(l.pts.length){all.push({p:l.pts[0],color:l.color},{p:l.pts[l.pts.length-1],color:l.color})}
+ let best=null,d=40;const t=map.latLngToContainerPoint(ll);
+ for(const e of all){const x=t.distanceTo(map.latLngToContainerPoint(e.p));if(x<d){d=x;best=e}}
+ return best;
+}
+map.on('click',ev=>{
+ const p=[ev.latlng.lat,ev.latlng.lng];
+ if(mode==='new'){if(!active)active={color:COLORS[lines.length%COLORS.length],pts:[],ext:false};addPoint(p)}
+ else if(mode==='extend'){
+  if(active)return addPoint(p);
+  const e=pickEnd(ev.latlng);
+  if(!e)return info('Bir hattın uç durağına dokun');
+  active={color:e.color,pts:[e.p],ext:true};info('Uç seçildi, yeni durak için haritaya dokun');
+ }
+});
+
+async function loadReal(){
+ const wanted=city;info('Gerçek hatlar yükleniyor…');$('real').disabled=true;
+ try{
+  const q=`[out:json][timeout:60];relation["route"~"^(subway|light_rail)$"](${CITIES[wanted].bbox})->.r;.r out geom;node(r.r);out;`;
+  const res=await fetch('https://overpass-api.de/api/interpreter',{method:'POST',body:new URLSearchParams({data:q})});
+  if(!res.ok)throw new Error(res.status);
+  const data=await res.json();if(wanted!==city)return;
+  const names=new Map(data.elements.filter(e=>e.type==='node').map(n=>[n.id,n.tags?.name]));
+  realLayer.clearLayers();ends=[];let n=0;
+  for(const r of data.elements.filter(e=>e.type==='relation')){
+   const color=r.tags?.colour||'#6b7280';
+   const stops=r.members.filter(m=>m.type==='node'&&m.role.startsWith('stop'));
+   for(const m of r.members)if(m.type==='way'&&m.geometry&&!m.role.startsWith('platform'))
+    L.polyline(m.geometry.map(g=>[g.lat,g.lon]),{color,weight:4,opacity:.8,interactive:false}).addTo(realLayer);
+   for(const s of stops)L.circleMarker([s.lat,s.lon],{radius:3,color,interactive:false}).addTo(realLayer);
+   for(const s of [stops[0],stops[stops.length-1]])if(s){
+    ends.push({p:[s.lat,s.lon],color});
+    L.circleMarker([s.lat,s.lon],{radius:7,color,fillColor:'#fff',fillOpacity:1,interactive:false}).bindTooltip(names.get(s.ref)||'Uç durak').addTo(realLayer);
+   }
+   n++;
+  }
+  draw(n?'Gerçek hatlar yüklendi':'Hat bulunamadı');
+ }catch(e){info('Hatlar yüklenemedi, biraz sonra tekrar dene')}
+ finally{$('real').disabled=false}
+}
+
+function setCity(k){city=k;realLayer.clearLayers();ends=[];lines=load();map.setView(CITIES[k].c,12);setMode(null,'Yeni hat ya da uzatma seç')}
+for(const[k,v]of Object.entries(CITIES))$('city').add(new Option(v.name,k));
+$('city').onchange=e=>setCity(e.target.value);
+$('base').onclick=()=>{const s=map.hasLayer(light);map.removeLayer(s?light:sat);(s?sat:light).addTo(map);$('base').textContent=s?'Beyaz harita':'Uydu'};
+$('real').onclick=loadReal;
+$('new').onclick=()=>setMode('new','Durak eklemek için haritaya dokun');
+$('extend').onclick=()=>setMode('extend','Bir uç durağa dokun');
+$('done').onclick=()=>setMode(null,'Hat kaydedildi');
+$('undo').onclick=()=>{const l=lines[lines.length-1];if(!l)return;l.pts.pop();if(l.pts.length<=(l.ext?1:0))lines.pop();save();setMode(null,'Geri alındı')};
+$('reset').onclick=()=>{if(confirm('Bu şehirdeki hatların silinsin mi?')){lines=[];save();setMode(null,'Sıfırlandı')}};
+setCity(city);
+</script>
+</body>
+</html>
